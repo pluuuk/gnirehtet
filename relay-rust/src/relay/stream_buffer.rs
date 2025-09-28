@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-use std::io;
+use std::io::{self, Write, IoSlice};
 
 /// Circular buffer to store a stream. Read/write boundaries are not preserved.
 pub struct StreamBuffer {
@@ -52,26 +52,61 @@ impl StreamBuffer {
         self.capacity() - self.size()
     }
 
-    pub fn write_to<W: io::Write>(&mut self, destination: &mut W) -> io::Result<usize> {
-        if self.head == self.tail {
-            // buffer is empty, nothing to do
-            Ok(0)
-        } else {
-            let w;
-            if self.head > self.tail {
-                let source_slice = &self.buf[self.tail..self.head];
-                w = destination.write(source_slice)?;
-                self.tail += w;
-            } else {
-                // self.head < self.tail
-                let source_slice = &self.buf[self.tail..];
-                w = destination.write(source_slice)?;
-                self.tail = (self.tail + w) % self.buf.len();
-            }
-            self.optimize();
-            Ok(w)
-        }
+pub fn write_to<W: Write>(&mut self, destination: &mut W) -> io::Result<usize> {
+    if self.head == self.tail {
+        return Ok(0);
     }
+
+    // Fast path: one contiguous run [tail..head)
+    if self.head > self.tail {
+        let source = &self.buf[self.tail..self.head];
+        let w = destination.write(source)?;
+        self.tail += w;
+        self.optimize();
+        return Ok(w);
+    }
+
+    // Wrap-around case: two runs, use a single writev:
+    //   [tail..end) and [0..head)
+    let first  = &self.buf[self.tail..];
+    let second = &self.buf[..self.head];
+    let mut slices = [IoSlice::new(first), IoSlice::new(second)];
+
+    // Single syscall; handle partial writes by advancing IoSlices in place.
+    let mut written_total = 0usize;
+    loop {
+        let n = destination.write_vectored(&slices)?;
+        if n == 0 {
+            break;
+        }
+        written_total += n;
+
+        // Advance within the current IoSlice(s).
+        let mut adv = n;
+        if adv < slices[0].len() {
+            slices[0] = IoSlice::new(&slices[0][adv..]);
+            break;
+        }
+        adv -= slices[0].len();
+
+        // First slice fully consumed; move to second.
+        if adv < slices[1].len() {
+            slices[0] = IoSlice::new(&[]);
+            slices[1] = IoSlice::new(&slices[1][adv..]);
+            break;
+        }
+
+        // Both consumed (should be rare but safe).
+        slices[0] = IoSlice::new(&[]);
+        slices[1] = IoSlice::new(&[]);
+        break;
+    }
+
+    // Update tail modulo capacity.
+    self.tail = (self.tail + written_total) % self.buf.len();
+    self.optimize();
+    Ok(written_total)
+}
 
     pub fn read_from(&mut self, source: &[u8]) {
         assert!(
